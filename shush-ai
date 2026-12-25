@@ -17,6 +17,7 @@ import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -30,6 +31,8 @@ BACKUP_FILE = BACKUP_DIR / "backup.json"
 ALL_APPS = ["claude", "muse", "chatgpt", "chatgpt-classic", "gemini"]
 
 CODEX_OS_GLOBAL_COMMANDS = [
+    "openAvatarOverlay",
+    "meetings.takeNotes",
     "spotlightSearch",
     "toggleNotch",
     "notchVoice",
@@ -104,7 +107,7 @@ APP_META = {
         "label": "ChatGPT Classic",
         "app_path": "/Applications/ChatGPT Classic.app",
         "bundle_id": "com.openai.chat",
-        "process_names": ["ChatGPT Classic"],
+        "process_names": ["ChatGPT Classic", "ChatGPTHelper"],
     },
     "gemini": {
         "label": "Gemini",
@@ -380,13 +383,68 @@ def muse_restore(bk: dict[str, Any], dry_run: bool) -> None:
 
 # --- ChatGPT (com.openai.codex) ---
 
-def chatgpt_paths() -> tuple[Path, Path]:
+def chatgpt_paths() -> tuple[Path, Path, Path]:
     codex_dir = HOME / ".codex"
-    return codex_dir / "keybindings.json", codex_dir / ".codex-global-state.json"
+    return (
+        codex_dir / "keybindings.json",
+        codex_dir / ".codex-global-state.json",
+        codex_dir / ".codex-global-state.sqlite",
+    )
+
+
+def _sqlite_read_global_keys(db_path: Path, keys: list[str]) -> dict[str, Any]:
+    if not db_path.exists():
+        return {}
+    result: dict[str, Any] = {}
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            cur = conn.cursor()
+            placeholders = ",".join("?" for _ in keys)
+            rows = cur.execute(
+                f"SELECT key, value FROM settings WHERE scope = 'global' AND key IN ({placeholders})",
+                keys,
+            ).fetchall()
+            for k, raw in rows:
+                try:
+                    result[k] = json.loads(raw)
+                except Exception:
+                    result[k] = raw
+        finally:
+            conn.close()
+    except Exception as exc:
+        print(f"  [warn] Failed to read {db_path}: {exc}", file=sys.stderr)
+    return result
+
+
+def _sqlite_write_global_keys(
+    db_path: Path, updates: dict[str, Any], deletes: list[str] | None = None, dry_run: bool = False
+) -> None:
+    if not db_path.exists():
+        return
+    if dry_run:
+        if updates:
+            print(f"  [dry-run] update SQLite {db_path} (scope=global): {list(updates.keys())}")
+        if deletes:
+            print(f"  [dry-run] delete SQLite {db_path} (scope=global): {deletes}")
+        return
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        cur = conn.cursor()
+        for k, v in updates.items():
+            cur.execute(
+                "INSERT OR REPLACE INTO settings (scope, key, value) VALUES ('global', ?, ?)",
+                (k, json.dumps(v)),
+            )
+        for k in deletes or []:
+            cur.execute("DELETE FROM settings WHERE scope = 'global' AND key = ?", (k,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def chatgpt_status() -> dict[str, Any]:
-    kb_path, gs_path = chatgpt_paths()
+    kb_path, gs_path, db_path = chatgpt_paths()
     _, kb = read_json(kb_path)
     _, gs = read_json(gs_path)
     kb_map: dict[str, Any] = {}
@@ -395,6 +453,8 @@ def chatgpt_status() -> dict[str, Any]:
             if isinstance(item, dict) and "command" in item:
                 kb_map[item["command"]] = item.get("key")
     gs = gs if isinstance(gs, dict) else {}
+    sql_vals = _sqlite_read_global_keys(db_path, CODEX_GLOBAL_STATE_KEYS)
+    use_sqlite = db_path.exists()
 
     details: dict[str, Any] = {}
     all_kb_muted = True
@@ -408,10 +468,11 @@ def chatgpt_status() -> dict[str, Any]:
             all_kb_muted = False
 
     all_gs_muted = True
+    source = sql_vals if use_sqlite else gs
     for k in CODEX_GLOBAL_STATE_KEYS:
-        if k in gs:
-            details[f"state:{k}"] = gs[k]
-            if gs[k] is not None:
+        if k in source:
+            details[f"state:{k}"] = source[k]
+            if source[k] is not None:
                 all_gs_muted = False
         else:
             details[f"state:{k}"] = "<default>"
@@ -421,20 +482,23 @@ def chatgpt_status() -> dict[str, Any]:
 
 
 def chatgpt_backup() -> dict[str, Any]:
-    kb_path, gs_path = chatgpt_paths()
+    kb_path, gs_path, db_path = chatgpt_paths()
     kb_exists, kb = read_json(kb_path)
     gs_exists, gs = read_json(gs_path)
     gs = gs if isinstance(gs, dict) else {}
+    sql_vals = _sqlite_read_global_keys(db_path, CODEX_GLOBAL_STATE_KEYS)
     return {
         "keybindings_exists": kb_exists,
         "keybindings_raw": kb,
         "global_state_exists": gs_exists,
         "global_state_keys": {k: gs[k] for k in CODEX_GLOBAL_STATE_KEYS if k in gs},
+        "sqlite_exists": db_path.exists(),
+        "sqlite_keys": sql_vals,
     }
 
 
 def chatgpt_mute(dry_run: bool) -> None:
-    kb_path, gs_path = chatgpt_paths()
+    kb_path, gs_path, db_path = chatgpt_paths()
     _, kb = read_json(kb_path)
     entries: list[dict[str, Any]] = kb if isinstance(kb, list) else []
     # Preserve non-global user keybindings, override os-global commands to key=null
@@ -453,9 +517,14 @@ def chatgpt_mute(dry_run: bool) -> None:
     if gs_exists or (HOME / ".codex").exists():
         write_json(gs_path, gs, dry_run=dry_run)
 
+    if db_path.exists():
+        _sqlite_write_global_keys(
+            db_path, {k: None for k in CODEX_GLOBAL_STATE_KEYS}, dry_run=dry_run
+        )
+
 
 def chatgpt_restore(bk: dict[str, Any], dry_run: bool) -> None:
-    kb_path, gs_path = chatgpt_paths()
+    kb_path, gs_path, db_path = chatgpt_paths()
     if bk.get("keybindings_exists"):
         write_json(kb_path, bk.get("keybindings_raw", []), dry_run=dry_run)
     elif kb_path.exists():
@@ -474,6 +543,12 @@ def chatgpt_restore(bk: dict[str, Any], dry_run: bool) -> None:
                 else:
                     gs.pop(k, None)
             write_json(gs_path, gs, dry_run=dry_run)
+
+    if db_path.exists():
+        saved_sql = bk.get("sqlite_keys", {})
+        updates = {k: saved_sql[k] for k in CODEX_GLOBAL_STATE_KEYS if k in saved_sql}
+        deletes = [k for k in CODEX_GLOBAL_STATE_KEYS if k not in saved_sql]
+        _sqlite_write_global_keys(db_path, updates, deletes=deletes, dry_run=dry_run)
 
 
 # --- ChatGPT Classic (com.openai.chat) ---

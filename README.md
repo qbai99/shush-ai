@@ -12,7 +12,7 @@ Tell your macOS AI desktop apps to stop fighting over `Option+Space`.
 | --- | --- | --- |
 | Claude | `com.anthropic.claudefordesktop` | Quick Entry, dictation, legacy global shortcut |
 | Muse | `com.meta.endo` | Quick invoke, dictation, voice call |
-| ChatGPT | `com.openai.codex` | Spotlight/Notch, voice, dictation, screenshot, appshot |
+| ChatGPT | `com.openai.codex` | Mini overlay (`Option+Space`), Spotlight/Notch, voice, dictation, screenshot, appshot, meetings |
 | ChatGPT Classic | `com.openai.chat` | Launcher, attached launcher |
 | Gemini | `com.google.GeminiMacOS` | Mini chat, full chat, appshot, screenshot, stream-to-cursor |
 
