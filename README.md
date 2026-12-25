@@ -1,46 +1,59 @@
 # shush-ai
 
-> Shush, AI apps! One-click CLI to mute (and restore) annoying global summon, dictation, screenshot, and voice hotkeys across macOS AI desktop apps.
+> Shush, AI apps. One-click CLI to mute (and restore) annoying global hotkeys across macOS AI desktop apps.
 
-Zero dependencies — uses only macOS built-in `python3`, `defaults`, and `osascript`. No Accessibility permissions or fragile UI scripting required.
+Every AI desktop app wants `Option + Space`, double-tap `Option`, `Fn`, or screenshot chords. **shush-ai** silences them all in one command — zero dependencies, no Accessibility permissions, and fully reversible.
 
 ## Supported Apps
 
-| App | Bundle ID | What gets muted |
-| --- | --- | --- |
-| **Claude** | `com.anthropic.claudefordesktop` | Quick Entry (`quickEntryShortcut`), dictation (`dictationShortcut`, `quickEntryDictationShortcut`), legacy quick entry & `globalShortcut` |
-| **Muse** | `com.meta.endo` | Quick invoke (`endo_hotkey_binding`, `endo_vanilla_quick_invoke_binding`), dictation (`endo_dictation_key`, `endo_vanilla_dictation_toggle_key`), voice call (`endo_voice_call_shortcut`) |
-| **ChatGPT** | `com.openai.codex` | All 9 OS-global commands in `~/.codex/keybindings.json` (`spotlightSearch`, `toggleNotch`, `notchVoice`, `screenshotToCurrentChat`, `screenshotToNewChat`, `dictateToDot`, `globalDictationHold`, `globalDictationSingleTap`, `realtimeVoice`) + appshot/dictation hotkeys in `~/.codex/.codex-global-state.json` |
-| **ChatGPT Classic** | `com.openai.chat` | `KeyboardShortcuts_toggleLauncher` & `KeyboardShortcuts_toggleAttachedLauncher` |
-| **Gemini** | `com.google.GeminiMacOS` | All 7 global shortcut modes in `com.google.GeminiMacOS.shareddata` (mini chat, full chat, appshot, screenshot full chat, and stream-to-cursor) |
+| App | Muted Global Hotkeys |
+| --- | --- |
+| **Claude** | Quick Entry, dictation, legacy global shortcut |
+| **Muse** | Quick invoke, dictation, voice call |
+| **ChatGPT** | Spotlight/Notch, voice, dictation, screenshot, appshot |
+| **ChatGPT Classic** | Launcher & attached launcher |
+| **Gemini** | Mini chat, full chat, appshot, screenshot, stream-to-cursor |
+
+## Quick Start
+
+Run directly without cloning:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qbai99/shush-ai/main/shush-ai | python3 - mute
+```
+
+Or install as a CLI command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qbai99/shush-ai/main/shush-ai -o /usr/local/bin/shush-ai && chmod +x /usr/local/bin/shush-ai
+```
 
 ## Usage
 
 ```bash
-# 1. Inspect current shortcut status across all supported apps
-./shush-ai status
+# Check current shortcut status
+shush-ai status
 
-# 2. Preview what would be changed (no files modified)
-./shush-ai mute --dry-run
+# Backup & mute all global shortcuts (restarts running apps)
+shush-ai mute
 
-# 3. Backup original settings and mute all global shortcuts (restarts running apps)
-./shush-ai mute
-
-# 4. Mute without restarting running apps
-./shush-ai mute --no-restart
-
-# 5. Mute only specific apps
-./shush-ai mute --apps claude,gemini
-
-# 6. Restore your original shortcuts from backup
-./shush-ai restore
+# Restore your original shortcuts
+shush-ai restore
 ```
 
-## Safety & Reversibility
+Useful flags:
+- `--dry-run` — preview changes without modifying anything
+- `--no-restart` — update configs without restarting running apps
+- `--apps claude,gemini` — target specific apps (`claude`, `muse`, `chatgpt`, `chatgpt-classic`, `gemini`)
 
-- Before muting any app for the first time, its original shortcut keys are backed up to `~/.config/shush-ai/backup.json`.
-- Running `mute` multiple times will **not** overwrite your original backup.
-- Only shortcut-related keys are touched — login sessions, chat history, MCP server configs, and in-app keybindings remain untouched.
+## Safety
+
+- Automatically backs up your original settings to `~/.config/shush-ai/backup.json` before the first mute.
+- Only touches shortcut keys — logins, chats, MCP servers, and in-app shortcuts are never modified.
+
+## Requirements
+
+- macOS with built-in `python3` (no third-party packages required)
 
 ## License
 
