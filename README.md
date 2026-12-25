@@ -4,6 +4,8 @@ Tell your macOS AI desktop apps to stop fighting over `Option+Space`.
 
 `shush-ai` is a zero-dependency CLI utility for macOS that disables and restores global keyboard shortcuts for AI desktop applications by writing directly to their local configuration files and `UserDefaults` domains.
 
+![shush-ai terminal demo](assets/demo.png)
+
 ## Supported Apps
 
 | App | Bundle ID | Scope |
