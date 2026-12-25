@@ -1,28 +1,28 @@
 # shush-ai
 
-> Shush, AI apps. One-click CLI to mute (and restore) annoying global hotkeys across macOS AI desktop apps.
+Tell your macOS AI desktop apps to stop fighting over `Option+Space`.
 
-Every AI desktop app wants `Option + Space`, double-tap `Option`, `Fn`, or screenshot chords. **shush-ai** silences them all in one command — zero dependencies, no Accessibility permissions, and fully reversible.
+`shush-ai` is a zero-dependency CLI utility for macOS that disables and restores global keyboard shortcuts for AI desktop applications by writing directly to their local configuration files and `UserDefaults` domains.
 
 ## Supported Apps
 
-| App | Muted Global Hotkeys |
-| --- | --- |
-| **Claude** | Quick Entry, dictation, legacy global shortcut |
-| **Muse** | Quick invoke, dictation, voice call |
-| **ChatGPT** | Spotlight/Notch, voice, dictation, screenshot, appshot |
-| **ChatGPT Classic** | Launcher & attached launcher |
-| **Gemini** | Mini chat, full chat, appshot, screenshot, stream-to-cursor |
+| App | Bundle ID | Scope |
+| --- | --- | --- |
+| Claude | `com.anthropic.claudefordesktop` | Quick Entry, dictation, legacy global shortcut |
+| Muse | `com.meta.endo` | Quick invoke, dictation, voice call |
+| ChatGPT | `com.openai.codex` | Spotlight/Notch, voice, dictation, screenshot, appshot |
+| ChatGPT Classic | `com.openai.chat` | Launcher, attached launcher |
+| Gemini | `com.google.GeminiMacOS` | Mini chat, full chat, appshot, screenshot, stream-to-cursor |
 
 ## Quick Start
 
-Run directly without cloning:
+Run directly:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qbai99/shush-ai/main/shush-ai | python3 - mute
 ```
 
-Or install as a CLI command:
+Or install to `PATH`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/qbai99/shush-ai/main/shush-ai -o /usr/local/bin/shush-ai && chmod +x /usr/local/bin/shush-ai
@@ -31,29 +31,25 @@ curl -fsSL https://raw.githubusercontent.com/qbai99/shush-ai/main/shush-ai -o /u
 ## Usage
 
 ```bash
-# Check current shortcut status
-shush-ai status
-
-# Backup & mute all global shortcuts (restarts running apps)
-shush-ai mute
-
-# Restore your original shortcuts
-shush-ai restore
+shush-ai status     # Inspect current global shortcut state
+shush-ai mute       # Back up existing config and disable global shortcuts
+shush-ai restore    # Restore backed-up shortcut config
 ```
 
-Useful flags:
-- `--dry-run` — preview changes without modifying anything
-- `--no-restart` — update configs without restarting running apps
-- `--apps claude,gemini` — target specific apps (`claude`, `muse`, `chatgpt`, `chatgpt-classic`, `gemini`)
+Options:
+- `--dry-run`: Print planned changes without modifying files or preferences.
+- `--no-restart`: Update configuration without restarting running apps.
+- `--apps <list>`: Comma-separated subset of `claude`, `muse`, `chatgpt`, `chatgpt-classic`, `gemini`.
 
-## Safety
+## How It Works
 
-- Automatically backs up your original settings to `~/.config/shush-ai/backup.json` before the first mute.
-- Only touches shortcut keys — logins, chats, MCP servers, and in-app shortcuts are never modified.
+- On first mute per app, original shortcut values are saved to `~/.config/shush-ai/backup.json`.
+- Only shortcut-related keys are modified; authentication state, chat history, MCP server configs, and in-app bindings are left untouched.
+- Does not require macOS Accessibility permissions.
 
 ## Requirements
 
-- macOS with built-in `python3` (no third-party packages required)
+- macOS with system `python3`
 
 ## License
 
