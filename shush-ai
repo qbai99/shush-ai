@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""
+One-click mute/restore global summon & dictation shortcuts for macOS AI desktop apps:
+- Claude (Claude.app / com.anthropic.claudefordesktop)
+- Muse (Muse.app / com.meta.endo)
+- ChatGPT (ChatGPT.app / com.openai.codex)
+- ChatGPT Classic (ChatGPT Classic.app / com.openai.chat)
+- Gemini (Gemini.app / com.google.GeminiMacOS)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+BACKUP_DIR = HOME / ".config" / "shush-ai"
+BACKUP_FILE = BACKUP_DIR / "backup.json"
+
+ALL_APPS = ["claude", "muse", "chatgpt", "chatgpt-classic", "gemini"]
+
+CODEX_OS_GLOBAL_COMMANDS = [
+    "spotlightSearch",
+    "toggleNotch",
+    "notchVoice",
+    "screenshotToCurrentChat",
+    "screenshotToNewChat",
+    "dictateToDot",
+    "globalDictationHold",
+    "globalDictationSingleTap",
+    "realtimeVoice",
+]
+
+CODEX_GLOBAL_STATE_KEYS = [
+    "appshotHotkey",
+    "appshotDotHotkey",
+    "appshotOtherChatHotkey",
+    "globalDictationHotkey",
+    "globalDictationToggleHotkey",
+]
+
+CLAUDE_CONFIG_MUTED = {
+    "quickEntryShortcut": "off",
+    "quickEntryDictationShortcut": "off",
+    "dictationShortcut": "off",
+    "legacyQuickEntryEnabled": False,
+    "sableOtterEnabled": False,
+}
+
+MUSE_DEFAULTS_MUTED = {
+    "endo_hotkey_binding": "none",
+    "endo_vanilla_quick_invoke_binding": "none",
+    "endo_dictation_key": "none",
+    "endo_vanilla_dictation_toggle_key": "none",
+    "endo_voice_call_shortcut": "none",
+}
+
+CHATGPT_CLASSIC_KEYS = [
+    "KeyboardShortcuts_toggleLauncher",
+    "KeyboardShortcuts_toggleAttachedLauncher",
+]
+
+GEMINI_SHARED_DOMAIN = "com.google.GeminiMacOS.shareddata"
+GEMINI_SHORTCUT_KEYS = [
+    "com.google.Gemini.miniChatShortcutMode",
+    "com.google.Gemini.fullChatShortcutMode",
+    "com.google.Gemini.appshotShortcutMode",
+    "com.google.Gemini.screenshotFullChatShortcutMode",
+    "com.google.Gemini.streamToCursorHoldShortcutMode",
+    "com.google.Gemini.streamToCursorStartStopShortcutMode",
+    "com.google.Gemini.streamToCursorAlwaysCallGeminiShortcutMode",
+]
+
+APP_META = {
+    "claude": {
+        "label": "Claude",
+        "app_path": "/Applications/Claude.app",
+        "bundle_id": "com.anthropic.claudefordesktop",
+        "process_names": ["Claude"],
+    },
+    "muse": {
+        "label": "Muse",
+        "app_path": "/Applications/Muse.app",
+        "bundle_id": "com.meta.endo",
+        "process_names": ["Muse"],
+    },
+    "chatgpt": {
+        "label": "ChatGPT",
+        "app_path": "/Applications/ChatGPT.app",
+        "bundle_id": "com.openai.codex",
+        "process_names": ["ChatGPT", "Skydive", "Spot"],
+    },
+    "chatgpt-classic": {
+        "label": "ChatGPT Classic",
+        "app_path": "/Applications/ChatGPT Classic.app",
+        "bundle_id": "com.openai.chat",
+        "process_names": ["ChatGPT Classic"],
+    },
+    "gemini": {
+        "label": "Gemini",
+        "app_path": "/Applications/Gemini.app",
+        "bundle_id": "com.google.GeminiMacOS",
+        "process_names": ["Gemini", "GeminiAppLauncher"],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Serialization helpers for plist / JSON backup
+# ---------------------------------------------------------------------------
+
+def encode_value(val: Any) -> Any:
+    if isinstance(val, bytes):
+        return {"__type__": "bytes", "b64": base64.b64encode(val).decode("ascii")}
+    if isinstance(val, datetime.datetime):
+        return {"__type__": "datetime", "iso": val.isoformat()}
+    if isinstance(val, dict):
+        return {k: encode_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [encode_value(v) for v in val]
+    return val
+
+
+def decode_value(val: Any) -> Any:
+    if isinstance(val, dict) and "__type__" in val:
+        if val["__type__"] == "bytes":
+            return base64.b64decode(val["b64"])
+        if val["__type__"] == "datetime":
+            return datetime.datetime.fromisoformat(val["iso"])
+    if isinstance(val, dict):
+        return {k: decode_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [decode_value(v) for v in val]
+    return val
+
+
+# ---------------------------------------------------------------------------
+# Low-level macOS UserDefaults & JSON helpers
+# ---------------------------------------------------------------------------
+
+def defaults_export(domain: str) -> dict[str, Any]:
+    res = subprocess.run(["defaults", "export", domain, "-"], capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return {}
+    try:
+        return plistlib.loads(res.stdout)
+    except Exception:
+        return {}
+
+
+def defaults_write(domain: str, key: str, value: Any, dry_run: bool = False) -> None:
+    if dry_run:
+        print(f"  [dry-run] defaults write {domain} {key} = {value!r}")
+        return
+    if isinstance(value, bool):
+        cmd = ["defaults", "write", domain, key, "-bool", "true" if value else "false"]
+    elif isinstance(value, int):
+        cmd = ["defaults", "write", domain, key, "-int", str(value)]
+    elif isinstance(value, float):
+        cmd = ["defaults", "write", domain, key, "-float", str(value)]
+    elif isinstance(value, str):
+        cmd = ["defaults", "write", domain, key, "-string", value]
+    else:
+        # Fallback: export, patch, import via stdin
+        data = defaults_export(domain)
+        data[key] = value
+        payload = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+        subprocess.run(["defaults", "import", domain, "-"], input=payload, check=True)
+        return
+    subprocess.run(cmd, check=True)
+
+
+def defaults_delete(domain: str, key: str, dry_run: bool = False) -> None:
+    if dry_run:
+        print(f"  [dry-run] defaults delete {domain} {key}")
+        return
+    subprocess.run(["defaults", "delete", domain, key], capture_output=True)
+
+
+def read_json(path: Path) -> tuple[bool, Any]:
+    if not path.exists():
+        return False, None
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return True, json.load(f)
+    except Exception as exc:
+        print(f"  [warn] Failed to parse {path}: {exc}", file=sys.stderr)
+        return True, None
+
+
+def write_json(path: Path, data: Any, dry_run: bool = False) -> None:
+    if dry_run:
+        print(f"  [dry-run] write JSON -> {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    tmp.replace(path)
+
+
+def is_app_running(bundle_id: str, app_path: str) -> bool:
+    script = (
+        f'tell application "System Events" to '
+        f'(count of (every process whose bundle identifier is "{bundle_id}")) > 0'
+    )
+    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip().lower() == "true":
+        return True
+    # Fallback check by app bundle path in process list
+    ps = subprocess.run(["pgrep", "-f", f"{app_path}/Contents/MacOS/"], capture_output=True)
+    return ps.returncode == 0
+
+
+def restart_app(app_key: str, dry_run: bool = False) -> bool:
+    meta = APP_META[app_key]
+    app_path = meta["app_path"]
+    bundle_id = meta["bundle_id"]
+
+    if not Path(app_path).exists():
+        return False
+    running = is_app_running(bundle_id, app_path)
+    # Also check helper processes like GeminiAppLauncher or Skydive
+    helper_running = False
+    for proc in meta["process_names"][1:]:
+        if subprocess.run(["pgrep", "-x", proc], capture_output=True).returncode == 0:
+            helper_running = True
+            break
+
+    if not running and not helper_running:
+        return False
+
+    if dry_run:
+        print(f"  [dry-run] would restart {meta['label']}")
+        return True
+
+    # Ask main app to quit gracefully first
+    if running:
+        subprocess.run(
+            ["osascript", "-e", f'tell application id "{bundle_id}" to quit'],
+            capture_output=True,
+        )
+        for _ in range(15):
+            if not is_app_running(bundle_id, app_path):
+                break
+            time.sleep(0.2)
+
+    # Terminate lingering helper processes so they reload UserDefaults
+    for proc in meta["process_names"][1:]:
+        subprocess.run(["killall", proc], capture_output=True)
+
+    if running:
+        subprocess.run(["open", "-g", "-a", app_path], capture_output=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Per-app handlers: inspect / capture_backup / mute / restore
+# ---------------------------------------------------------------------------
+
+def claude_paths() -> tuple[Path, Path]:
+    base = HOME / "Library" / "Application Support" / "Claude"
+    return base / "config.json", base / "claude_desktop_config.json"
+
+
+def claude_status() -> dict[str, Any]:
+    cfg_path, desktop_path = claude_paths()
+    _, cfg = read_json(cfg_path)
+    _, dcfg = read_json(desktop_path)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    dcfg = dcfg if isinstance(dcfg, dict) else {}
+
+    details = {
+        "quickEntryShortcut": cfg.get("quickEntryShortcut", "<default: double-tap-option>"),
+        "dictationShortcut": cfg.get("dictationShortcut", "<default: default>"),
+        "quickEntryDictationShortcut": cfg.get("quickEntryDictationShortcut", "<default: off>"),
+        "legacyQuickEntryEnabled": cfg.get("legacyQuickEntryEnabled", "<default: true>"),
+        "globalShortcut (legacy)": dcfg.get("globalShortcut", "<unset>"),
+    }
+    muted = (
+        cfg.get("quickEntryShortcut") == "off"
+        and cfg.get("dictationShortcut") == "off"
+        and cfg.get("quickEntryDictationShortcut") == "off"
+        and cfg.get("legacyQuickEntryEnabled") is False
+        and dcfg.get("globalShortcut", "") in ("", None)
+    )
+    return {"muted": muted, "details": details}
+
+
+def claude_backup() -> dict[str, Any]:
+    cfg_path, desktop_path = claude_paths()
+    cfg_exists, cfg = read_json(cfg_path)
+    dcfg_exists, dcfg = read_json(desktop_path)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    dcfg = dcfg if isinstance(dcfg, dict) else {}
+    return {
+        "config_exists": cfg_exists,
+        "config_keys": {k: cfg[k] for k in CLAUDE_CONFIG_MUTED if k in cfg},
+        "desktop_exists": dcfg_exists,
+        "desktop_has_globalShortcut": "globalShortcut" in dcfg,
+        "desktop_globalShortcut": dcfg.get("globalShortcut"),
+    }
+
+
+def claude_mute(dry_run: bool) -> None:
+    cfg_path, desktop_path = claude_paths()
+    _, cfg = read_json(cfg_path)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    cfg.update(CLAUDE_CONFIG_MUTED)
+    write_json(cfg_path, cfg, dry_run=dry_run)
+
+    dcfg_exists, dcfg = read_json(desktop_path)
+    if dcfg_exists and isinstance(dcfg, dict) and dcfg.get("globalShortcut"):
+        dcfg["globalShortcut"] = ""
+        write_json(desktop_path, dcfg, dry_run=dry_run)
+
+
+def claude_restore(bk: dict[str, Any], dry_run: bool) -> None:
+    cfg_path, desktop_path = claude_paths()
+    _, cfg = read_json(cfg_path)
+    if isinstance(cfg, dict):
+        saved = bk.get("config_keys", {})
+        for k in CLAUDE_CONFIG_MUTED:
+            if k in saved:
+                cfg[k] = saved[k]
+            else:
+                cfg.pop(k, None)
+        write_json(cfg_path, cfg, dry_run=dry_run)
+
+    if bk.get("desktop_exists"):
+        _, dcfg = read_json(desktop_path)
+        if isinstance(dcfg, dict):
+            if bk.get("desktop_has_globalShortcut"):
+                dcfg["globalShortcut"] = bk.get("desktop_globalShortcut")
+            else:
+                dcfg.pop("globalShortcut", None)
+            write_json(desktop_path, dcfg, dry_run=dry_run)
+
+
+# --- Muse ---
+
+def muse_status() -> dict[str, Any]:
+    pl = defaults_export("com.meta.endo")
+    details = {k: pl.get(k, "<default>") for k in MUSE_DEFAULTS_MUTED}
+    muted = all(pl.get(k) == "none" for k in MUSE_DEFAULTS_MUTED)
+    return {"muted": muted, "details": details}
+
+
+def muse_backup() -> dict[str, Any]:
+    pl = defaults_export("com.meta.endo")
+    return {
+        "keys": {k: encode_value(pl[k]) for k in MUSE_DEFAULTS_MUTED if k in pl},
+    }
+
+
+def muse_mute(dry_run: bool) -> None:
+    for k, v in MUSE_DEFAULTS_MUTED.items():
+        defaults_write("com.meta.endo", k, v, dry_run=dry_run)
+
+
+def muse_restore(bk: dict[str, Any], dry_run: bool) -> None:
+    saved = bk.get("keys", {})
+    for k in MUSE_DEFAULTS_MUTED:
+        if k in saved:
+            defaults_write("com.meta.endo", k, decode_value(saved[k]), dry_run=dry_run)
+        else:
+            defaults_delete("com.meta.endo", k, dry_run=dry_run)
+
+
+# --- ChatGPT (com.openai.codex) ---
+
+def chatgpt_paths() -> tuple[Path, Path]:
+    codex_dir = HOME / ".codex"
+    return codex_dir / "keybindings.json", codex_dir / ".codex-global-state.json"
+
+
+def chatgpt_status() -> dict[str, Any]:
+    kb_path, gs_path = chatgpt_paths()
+    _, kb = read_json(kb_path)
+    _, gs = read_json(gs_path)
+    kb_map: dict[str, Any] = {}
+    if isinstance(kb, list):
+        for item in kb:
+            if isinstance(item, dict) and "command" in item:
+                kb_map[item["command"]] = item.get("key")
+    gs = gs if isinstance(gs, dict) else {}
+
+    details: dict[str, Any] = {}
+    all_kb_muted = True
+    for cmd in CODEX_OS_GLOBAL_COMMANDS:
+        if cmd in kb_map:
+            details[f"keybind:{cmd}"] = kb_map[cmd]
+            if kb_map[cmd] is not None:
+                all_kb_muted = False
+        else:
+            details[f"keybind:{cmd}"] = "<default>"
+            all_kb_muted = False
+
+    all_gs_muted = True
+    for k in CODEX_GLOBAL_STATE_KEYS:
+        if k in gs:
+            details[f"state:{k}"] = gs[k]
+            if gs[k] is not None:
+                all_gs_muted = False
+        else:
+            details[f"state:{k}"] = "<default>"
+            all_gs_muted = False
+
+    return {"muted": all_kb_muted and all_gs_muted, "details": details}
+
+
+def chatgpt_backup() -> dict[str, Any]:
+    kb_path, gs_path = chatgpt_paths()
+    kb_exists, kb = read_json(kb_path)
+    gs_exists, gs = read_json(gs_path)
+    gs = gs if isinstance(gs, dict) else {}
+    return {
+        "keybindings_exists": kb_exists,
+        "keybindings_raw": kb,
+        "global_state_exists": gs_exists,
+        "global_state_keys": {k: gs[k] for k in CODEX_GLOBAL_STATE_KEYS if k in gs},
+    }
+
+
+def chatgpt_mute(dry_run: bool) -> None:
+    kb_path, gs_path = chatgpt_paths()
+    _, kb = read_json(kb_path)
+    entries: list[dict[str, Any]] = kb if isinstance(kb, list) else []
+    # Preserve non-global user keybindings, override os-global commands to key=null
+    filtered = [
+        item for item in entries
+        if not (isinstance(item, dict) and item.get("command") in CODEX_OS_GLOBAL_COMMANDS)
+    ]
+    for cmd in CODEX_OS_GLOBAL_COMMANDS:
+        filtered.append({"command": cmd, "key": None, "version": 1})
+    write_json(kb_path, filtered, dry_run=dry_run)
+
+    gs_exists, gs = read_json(gs_path)
+    gs = gs if isinstance(gs, dict) else {}
+    for k in CODEX_GLOBAL_STATE_KEYS:
+        gs[k] = None
+    if gs_exists or (HOME / ".codex").exists():
+        write_json(gs_path, gs, dry_run=dry_run)
+
+
+def chatgpt_restore(bk: dict[str, Any], dry_run: bool) -> None:
+    kb_path, gs_path = chatgpt_paths()
+    if bk.get("keybindings_exists"):
+        write_json(kb_path, bk.get("keybindings_raw", []), dry_run=dry_run)
+    elif kb_path.exists():
+        if dry_run:
+            print(f"  [dry-run] remove {kb_path}")
+        else:
+            kb_path.unlink()
+
+    if bk.get("global_state_exists"):
+        _, gs = read_json(gs_path)
+        if isinstance(gs, dict):
+            saved = bk.get("global_state_keys", {})
+            for k in CODEX_GLOBAL_STATE_KEYS:
+                if k in saved:
+                    gs[k] = saved[k]
+                else:
+                    gs.pop(k, None)
+            write_json(gs_path, gs, dry_run=dry_run)
+
+
+# --- ChatGPT Classic (com.openai.chat) ---
+
+def chatgpt_classic_status() -> dict[str, Any]:
+    pl = defaults_export("com.openai.chat")
+    details = {k: pl.get(k, "<unset>") for k in CHATGPT_CLASSIC_KEYS}
+    muted = all(pl.get(k) is False for k in CHATGPT_CLASSIC_KEYS)
+    return {"muted": muted, "details": details}
+
+
+def chatgpt_classic_backup() -> dict[str, Any]:
+    pl = defaults_export("com.openai.chat")
+    return {
+        "keys": {k: encode_value(pl[k]) for k in CHATGPT_CLASSIC_KEYS if k in pl},
+    }
+
+
+def chatgpt_classic_mute(dry_run: bool) -> None:
+    for k in CHATGPT_CLASSIC_KEYS:
+        defaults_write("com.openai.chat", k, False, dry_run=dry_run)
+
+
+def chatgpt_classic_restore(bk: dict[str, Any], dry_run: bool) -> None:
+    saved = bk.get("keys", {})
+    for k in CHATGPT_CLASSIC_KEYS:
+        if k in saved:
+            defaults_write("com.openai.chat", k, decode_value(saved[k]), dry_run=dry_run)
+        else:
+            defaults_delete("com.openai.chat", k, dry_run=dry_run)
+
+
+# --- Gemini (com.google.GeminiMacOS) ---
+
+def gemini_status() -> dict[str, Any]:
+    pl = defaults_export(GEMINI_SHARED_DOMAIN)
+    reg = pl.get("shortcutRegistrationStatuses", {})
+    details: dict[str, Any] = {}
+    for k in GEMINI_SHORTCUT_KEYS:
+        short = k.replace("com.google.Gemini.", "")
+        val = pl.get(k)
+        if val is None and isinstance(reg, dict) and k in reg:
+            details[short] = f"<default: {reg[k]}>"
+        elif val is None:
+            details[short] = "<default>"
+        else:
+            details[short] = val
+    muted = all(pl.get(k) == "none" for k in GEMINI_SHORTCUT_KEYS)
+    return {"muted": muted, "details": details}
+
+
+def gemini_backup() -> dict[str, Any]:
+    pl = defaults_export(GEMINI_SHARED_DOMAIN)
+    return {
+        "keys": {k: encode_value(pl[k]) for k in GEMINI_SHORTCUT_KEYS if k in pl},
+    }
+
+
+def gemini_mute(dry_run: bool) -> None:
+    for k in GEMINI_SHORTCUT_KEYS:
+        defaults_write(GEMINI_SHARED_DOMAIN, k, "none", dry_run=dry_run)
+
+
+def gemini_restore(bk: dict[str, Any], dry_run: bool) -> None:
+    saved = bk.get("keys", {})
+    for k in GEMINI_SHORTCUT_KEYS:
+        if k in saved:
+            defaults_write(GEMINI_SHARED_DOMAIN, k, decode_value(saved[k]), dry_run=dry_run)
+        else:
+            defaults_delete(GEMINI_SHARED_DOMAIN, k, dry_run=dry_run)
+
+
+HANDLERS = {
+    "claude": (claude_status, claude_backup, claude_mute, claude_restore),
+    "muse": (muse_status, muse_backup, muse_mute, muse_restore),
+    "chatgpt": (chatgpt_status, chatgpt_backup, chatgpt_mute, chatgpt_restore),
+    "chatgpt-classic": (
+        chatgpt_classic_status,
+        chatgpt_classic_backup,
+        chatgpt_classic_mute,
+        chatgpt_classic_restore,
+    ),
+    "gemini": (gemini_status, gemini_backup, gemini_mute, gemini_restore),
+}
+
+
+# ---------------------------------------------------------------------------
+# Backup management
+# ---------------------------------------------------------------------------
+
+def load_backup() -> dict[str, Any]:
+    if not BACKUP_FILE.exists():
+        return {}
+    try:
+        with BACKUP_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_backup(data: dict[str, Any], dry_run: bool = False) -> None:
+    if dry_run:
+        print(f"[dry-run] would update backup at {BACKUP_FILE}")
+        return
+    write_json(BACKUP_FILE, data, dry_run=False)
+
+
+# ---------------------------------------------------------------------------
+# CLI commands
+# ---------------------------------------------------------------------------
+
+def select_apps(apps_arg: str | None) -> list[str]:
+    if not apps_arg:
+        return list(ALL_APPS)
+    chosen = [a.strip().lower() for a in apps_arg.split(",") if a.strip()]
+    invalid = [a for a in chosen if a not in ALL_APPS]
+    if invalid:
+        print(f"Error: unknown app(s): {', '.join(invalid)}", file=sys.stderr)
+        print(f"Supported apps: {', '.join(ALL_APPS)}", file=sys.stderr)
+        sys.exit(2)
+    return chosen
+
+
+def cmd_status(apps: list[str], verbose: bool) -> int:
+    print("AI Global Shortcut Status:")
+    print("-" * 60)
+    for app in apps:
+        meta = APP_META[app]
+        installed = Path(meta["app_path"]).exists()
+        status_fn = HANDLERS[app][0]
+        st = status_fn()
+        state = "MUTED" if st["muted"] else "ACTIVE"
+        inst_tag = "" if installed else " (not installed)"
+        print(f"  {meta['label']:<18} [{state}]{inst_tag}")
+        if verbose or not st["muted"]:
+            for k, v in st["details"].items():
+                print(f"      {k}: {v}")
+    print("-" * 60)
+    if BACKUP_FILE.exists():
+        print(f"Backup file: {BACKUP_FILE}")
+    else:
+        print("Backup file: (none yet)")
+    return 0
+
+
+def cmd_mute(apps: list[str], restart: bool, dry_run: bool) -> int:
+    backup = load_backup()
+    backup_apps = backup.setdefault("apps", {})
+
+    changed_apps: list[str] = []
+    for app in apps:
+        meta = APP_META[app]
+        status_fn, backup_fn, mute_fn, _ = HANDLERS[app]
+        st = status_fn()
+        # Only snapshot original state if we haven't already backed up this app
+        if app not in backup_apps:
+            backup_apps[app] = backup_fn()
+            backup["created_at"] = backup.get(
+                "created_at", datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            backup["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        if st["muted"]:
+            print(f"[skip] {meta['label']} is already muted.")
+            continue
+
+        print(f"[mute] {meta['label']}...")
+        mute_fn(dry_run=dry_run)
+        changed_apps.append(app)
+
+    save_backup(backup, dry_run=dry_run)
+
+    if not dry_run and changed_apps:
+        # Flush macOS preference daemon cache
+        subprocess.run(["killall", "cfprefsd"], capture_output=True)
+
+    if restart and changed_apps:
+        for app in changed_apps:
+            if restart_app(app, dry_run=dry_run) and not dry_run:
+                print(f"[restart] {APP_META[app]['label']} restarted to apply changes.")
+
+    if not changed_apps:
+        print("All selected apps are already muted.")
+    elif not restart:
+        print("Done. Restart any running apps to apply the new settings.")
+    else:
+        print("Done! All selected AI global shortcuts are muted.")
+    return 0
+
+
+def cmd_restore(apps: list[str], restart: bool, dry_run: bool) -> int:
+    backup = load_backup()
+    backup_apps = backup.get("apps", {})
+    if not backup_apps:
+        print(f"No backup found at {BACKUP_FILE}. Nothing to restore.", file=sys.stderr)
+        return 1
+
+    restored_apps: list[str] = []
+    for app in apps:
+        meta = APP_META[app]
+        if app not in backup_apps:
+            print(f"[skip] No backup entry for {meta['label']}.")
+            continue
+        print(f"[restore] {meta['label']}...")
+        _, _, _, restore_fn = HANDLERS[app]
+        restore_fn(backup_apps[app], dry_run=dry_run)
+        restored_apps.append(app)
+
+    if not dry_run and restored_apps:
+        subprocess.run(["killall", "cfprefsd"], capture_output=True)
+        # Remove restored entries from backup so a future mute takes a fresh snapshot
+        for app in restored_apps:
+            backup_apps.pop(app, None)
+        if backup_apps:
+            save_backup(backup, dry_run=False)
+        elif BACKUP_FILE.exists():
+            BACKUP_FILE.unlink()
+
+    if restart and restored_apps:
+        for app in restored_apps:
+            if restart_app(app, dry_run=dry_run) and not dry_run:
+                print(f"[restart] {APP_META[app]['label']} restarted to apply restored shortcuts.")
+
+    print("Restore complete.")
+    return 0
+
+
+def main() -> int:
+    if sys.platform != "darwin":
+        print("Error: This tool only supports macOS.", file=sys.stderr)
+        return 1
+
+    parser = argparse.ArgumentParser(
+        prog="shush-ai",
+        description="One-click mute & restore global shortcuts for macOS AI apps (Claude, Muse, ChatGPT, Gemini).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show current shortcut status for each app")
+    p_status.add_argument("--apps", help=f"Comma-separated list ({','.join(ALL_APPS)})")
+    p_status.add_argument("-v", "--verbose", action="store_true", help="Show all keys even when muted")
+
+    p_mute = sub.add_parser("mute", help="Backup and disable all global shortcuts")
+    p_mute.add_argument("--apps", help=f"Comma-separated list ({','.join(ALL_APPS)})")
+    p_mute.add_argument("--no-restart", action="store_true", help="Do not restart running apps")
+    p_mute.add_argument("--dry-run", action="store_true", help="Preview changes without modifying anything")
+
+    p_restore = sub.add_parser("restore", help="Restore shortcuts from backup")
+    p_restore.add_argument("--apps", help=f"Comma-separated list ({','.join(ALL_APPS)})")
+    p_restore.add_argument("--no-restart", action="store_true", help="Do not restart running apps")
+    p_restore.add_argument("--dry-run", action="store_true", help="Preview changes without modifying anything")
+
+    args = parser.parse_args()
+    apps = select_apps(args.apps)
+
+    if args.command == "status":
+        return cmd_status(apps, verbose=args.verbose)
+    if args.command == "mute":
+        return cmd_mute(apps, restart=not args.no_restart, dry_run=args.dry_run)
+    if args.command == "restore":
+        return cmd_restore(apps, restart=not args.no_restart, dry_run=args.dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
